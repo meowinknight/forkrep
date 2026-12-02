@@ -341,6 +341,7 @@ dependencies = [
  "blake3",
  "jaxe-core",
  "jaxe-formats",
+ "jaxe-keys",
  "jaxe-pipeline",
  "jaxe-shader",
  "mimalloc",
@@ -367,6 +368,10 @@ dependencies = [
  "windows-sys",
  "zlib-rs",
 ]
+
+[[package]]
+name = "jaxe-keys"
+version = "0.1.0"
 
 [[package]]
 name = "jaxe-loader"

@@ -22,6 +22,7 @@ jaxe-shader = { path = "crates/jaxe-shader" }
 jaxe-formats = { path = "crates/jaxe-formats" }
 jaxe-pipeline = { path = "crates/jaxe-pipeline" }
 jaxe-game = { path = "crates/jaxe-game" }
+jaxe-keys = { path = "crates/jaxe-keys" }
 
 # External crates
 anyhow = "1.0.104"

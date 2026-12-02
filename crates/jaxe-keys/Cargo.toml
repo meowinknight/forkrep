@@ -1,0 +1,10 @@
+[package]
+name = "jaxe-keys"
+description = "In-game key bindings and the state machine of the F1 menu that changes them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

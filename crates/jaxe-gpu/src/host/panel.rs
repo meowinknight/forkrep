@@ -1,5 +1,6 @@
 //! Diagnostics: the run's numbers on the picture (`JAXE_PANEL=1`; off by
-//! default; F3 shows and hides it while our window has the focus): a sleek
+//! default; F3 shows and hides it while our window has the focus; F1 opens a menu
+//! that shows the keys and changes them, kept in `%LOCALAPPDATA%\jaxe\keys.txt`): a sleek
 //! dark HUD in the upper left corner with large coloured FPS, live frame-time
 //! graph, GPU/VRAM/RAM stats and per-core CPU bars, so that a screenshot
 //! carries them. Made again twice a second from the counters of the frame-rate
@@ -7,13 +8,15 @@
 //! buffer in the card's memory onto the swap chain's buffer.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
+use jaxe_keys::{Action, Effect, Key, Keymap, Menu};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
@@ -31,6 +34,10 @@ const BASE_H: u32 = 120;
 /// Logical dimensions of the automatic shader-compilation banner.
 const BANNER_W: u32 = 480;
 const BANNER_H: u32 = 56;
+
+/// Logical size of the key bindings menu (F1).
+const MENU_W: u32 = 420;
+const MENU_H: u32 = 132;
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 172;
@@ -63,18 +70,19 @@ fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
-/// F3 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return false;
-    }
+/// One of our windows is in front.
+fn ours_in_front() -> bool {
     let mut process = 0;
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     process == std::process::id()
+}
+
+/// Whether the key is down now.
+fn key_down(key: Key) -> bool {
+    // SAFETY: a plain query.
+    let state = unsafe { GetAsyncKeyState(i32::from(key.0)) };
+    state < 0
 }
 
 /// Seven rows of five dots, the leftmost the highest bit.
@@ -743,6 +751,28 @@ fn paint_compile_banner(remaining: u64, peak: u64) -> Canvas {
     c
 }
 
+/// The key bindings menu: the actions and their keys, the selected one marked.
+fn paint_menu(view: &jaxe_keys::View) -> Canvas {
+    let mut c = Canvas::new(MENU_W, MENU_H, BG);
+    c.border(0, 0, MENU_W, MENU_H, ORANGE);
+    c.text(14, 10, 2, YELLOW, view.title);
+    for (i, row) in view.rows.iter().enumerate() {
+        let y = 36 + i as u32 * 22;
+        if row.selected {
+            c.rect(8, y - 3, MENU_W - 16, 20, BAR_BG);
+        }
+        let mark = if row.selected { ">" } else { " " };
+        c.text(14, y, 2, if row.selected { CYAN } else { WHITE }, &format!("{mark} {}", row.label));
+        let x = MENU_W.saturating_sub(14 + row.key.len() as u32 * 12);
+        c.text(x, y, 2, if row.capturing { PINK } else { ORANGE_T }, &row.key);
+    }
+    if !view.status.is_empty() {
+        c.text(14, MENU_H - 34, 1, ORANGE_T, &trunc(&view.status, 60));
+    }
+    c.text(14, MENU_H - 18, 1, MUTED, view.footer);
+    c
+}
+
 /// Top-center origin for the shader-compilation banner, shifting to bottom-center
 /// if the F3 HUD is visible and would intersect it on a narrow screen.
 fn banner_origin(
@@ -920,11 +950,22 @@ pub(super) struct Panel {
     compile_changed: bool,
     banner: Option<Buffers>,
     banner_failed: bool,
+    /// The key bindings, the F1 menu that changes them, and where they are kept.
+    keymap: Keymap,
+    menu: Menu,
+    keys_path: Option<PathBuf>,
+    /// Which keys were down at the last look (by virtual-key code).
+    down: [bool; 256],
+    menu_buffers: Option<Buffers>,
+    menu_failed: bool,
+    menu_changed: bool,
 }
 
 impl Panel {
     pub(super) fn new() -> Panel {
         let now = Instant::now();
+        let keys_path = Keymap::default_path();
+        let keymap = keys_path.as_deref().map(Keymap::load).unwrap_or_default();
         Panel {
             since: now,
             frames: 0,
@@ -947,15 +988,61 @@ impl Panel {
             compile_changed: false,
             banner: None,
             banner_failed: false,
+            keymap,
+            menu: Menu::default(),
+            keys_path,
+            down: [false; 256],
+            menu_buffers: None,
+            menu_failed: false,
+            menu_changed: false,
+        }
+    }
+
+    /// Looks at the keys: the ones bound while the menu is closed, all it needs while it is open.
+    /// A key counts when it went down since the last look with one of our windows in front.
+    fn poll_keys(&mut self) {
+        let was_open = self.menu.is_open();
+        let front = ours_in_front();
+        let polled: Vec<Key> = if was_open {
+            Key::polled().collect()
+        } else {
+            Action::ALL.iter().map(|&a| self.keymap.get(a)).collect()
+        };
+        let mut went_down = Vec::new();
+        for key in polled {
+            let now = key_down(key);
+            if now && !self.down[usize::from(key.0)] && front {
+                went_down.push(key);
+            }
+            self.down[usize::from(key.0)] = now;
+        }
+        for key in went_down {
+            match self.menu.press(&mut self.keymap, key) {
+                Effect::None => {}
+                Effect::TogglePanel => {
+                    shown().fetch_xor(true, Ordering::Relaxed);
+                }
+                Effect::Changed => {
+                    if let Some(path) = &self.keys_path {
+                        // Not saving only means the change is gone next run.
+                        let _ = self.keymap.save(path);
+                    }
+                }
+            }
+            self.menu_changed = true;
+        }
+        if !was_open && self.menu.is_open() {
+            // What is held as it opens (the key that did it) is not a press the next time.
+            for key in Key::polled() {
+                self.down[usize::from(key.0)] = key_down(key);
+            }
         }
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and shader queue.)
     pub(super) fn frame(&mut self, line: bool) {
-        if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
-        }
+        self.poll_keys();
         let now = Instant::now();
         let making = crate::pipeline::making();
         if making > 0 {
@@ -1101,7 +1188,8 @@ impl Panel {
         self.last_size = (width, height);
         let draw_hud = shown().load(Ordering::Relaxed) && !self.failed && self.snap.is_some();
         let draw_banner = self.compile_making > 0 && !self.banner_failed;
-        if !draw_hud && !draw_banner {
+        let draw_menu = self.menu.is_open() && !self.menu_failed;
+        if !draw_hud && !draw_banner && !draw_menu {
             return;
         }
         let began = Instant::now();
@@ -1144,6 +1232,23 @@ impl Panel {
                 let bsize = (BANNER_W * scale, BANNER_H * scale);
                 let origin = banner_origin((width, height), bsize, scale, hud_box);
                 banner.copy_to(&list.list, back, (width, height), origin);
+            }
+        }
+
+        if draw_menu {
+            if self.menu_buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+                std::mem::forget(self.menu_buffers.take());
+                self.menu_buffers = Buffers::new(host, format, scale, MENU_W, MENU_H);
+                self.menu_failed = self.menu_buffers.is_none();
+                self.menu_changed = true;
+            }
+            if let Some(buffers) = &mut self.menu_buffers {
+                if std::mem::take(&mut self.menu_changed) {
+                    buffers.write_canvas(&paint_menu(&self.menu.view(&self.keymap)));
+                }
+                let (w, h) = (MENU_W * scale, MENU_H * scale);
+                let origin = (width.saturating_sub(w) / 2, height.saturating_sub(h) / 2);
+                buffers.copy_to(&list.list, back, (width, height), origin);
             }
         }
 

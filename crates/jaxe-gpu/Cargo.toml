@@ -13,6 +13,7 @@ zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 jaxe-core.workspace = true
+jaxe-keys.workspace = true
 jaxe-formats.workspace = true
 jaxe-pipeline.workspace = true
 jaxe-shader = { workspace = true, features = ["host"] }
