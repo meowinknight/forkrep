@@ -1,6 +1,7 @@
 //! Diagnostics: the run's numbers on the picture (`JAXE_PANEL=1`; off by
 //! default; F3 shows and hides it while our window has the focus; F1 opens a menu
-//! that shows the keys and changes them, kept in `%LOCALAPPDATA%\jaxe\keys.txt`): a sleek
+//! that shows the keys and changes them, kept in `%LOCALAPPDATA%\jaxe\keys.txt`; the keyboard and mouse to
+//! controller keys in `pad.txt` beside it): a sleek
 //! dark HUD in the upper left corner with large coloured FPS, live frame-time
 //! graph, GPU/VRAM/RAM stats and per-core CPU bars, so that a screenshot
 //! carries them. Made again twice a second from the counters of the frame-rate
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use jaxe_keys::pad::{self, PadBindings, Profile};
 use jaxe_keys::{Action, Effect, Key, Keymap, Menu};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -36,8 +38,8 @@ const BANNER_W: u32 = 480;
 const BANNER_H: u32 = 56;
 
 /// Logical size of the key bindings menu (F1).
-const MENU_W: u32 = 420;
-const MENU_H: u32 = 132;
+const MENU_W: u32 = 600;
+const MENU_H: u32 = 300;
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 172;
@@ -751,23 +753,26 @@ fn paint_compile_banner(remaining: u64, peak: u64) -> Canvas {
     c
 }
 
-/// The key bindings menu: the actions and their keys, the selected one marked.
+/// The key bindings menu: the lines in view, each with its keys, the selected one marked.
 fn paint_menu(view: &jaxe_keys::View) -> Canvas {
     let mut c = Canvas::new(MENU_W, MENU_H, BG);
     c.border(0, 0, MENU_W, MENU_H, ORANGE);
     c.text(14, 10, 2, YELLOW, view.title);
+    c.text(14, 30, 1, MUTED, view.profile);
+    let place = format!("{}/{}", view.place.0, view.place.1);
+    c.text(MENU_W.saturating_sub(14 + place.len() as u32 * 6), 30, 1, MUTED, &place);
     for (i, row) in view.rows.iter().enumerate() {
-        let y = 36 + i as u32 * 22;
+        let y = 46 + i as u32 * 20;
         if row.selected {
             c.rect(8, y - 3, MENU_W - 16, 20, BAR_BG);
         }
         let mark = if row.selected { ">" } else { " " };
         c.text(14, y, 2, if row.selected { CYAN } else { WHITE }, &format!("{mark} {}", row.label));
-        let x = MENU_W.saturating_sub(14 + row.key.len() as u32 * 12);
-        c.text(x, y, 2, if row.capturing { PINK } else { ORANGE_T }, &row.key);
+        // The keys start after the longest label (18 letters) and run to the edge.
+        c.text(256, y, 2, if row.capturing { PINK } else { ORANGE_T }, &trunc(&row.key, 28));
     }
     if !view.status.is_empty() {
-        c.text(14, MENU_H - 34, 1, ORANGE_T, &trunc(&view.status, 60));
+        c.text(14, MENU_H - 34, 1, ORANGE_T, &trunc(&view.status, 90));
     }
     c.text(14, MENU_H - 18, 1, MUTED, view.footer);
     c
@@ -952,8 +957,12 @@ pub(super) struct Panel {
     banner_failed: bool,
     /// The key bindings, the F1 menu that changes them, and where they are kept.
     keymap: Keymap,
+    pad: PadBindings,
     menu: Menu,
     keys_path: Option<PathBuf>,
+    pad_path: Option<PathBuf>,
+    /// Keys held as the menu closed: the game does not see them until they are let go.
+    hold_off: bool,
     /// Which keys were down at the last look (by virtual-key code).
     down: [bool; 256],
     menu_buffers: Option<Buffers>,
@@ -966,6 +975,9 @@ impl Panel {
         let now = Instant::now();
         let keys_path = Keymap::default_path();
         let keymap = keys_path.as_deref().map(Keymap::load).unwrap_or_default();
+        let pad_path = PadBindings::default_path();
+        let pad = pad_path.as_deref().map(PadBindings::load).unwrap_or_default();
+        pad::publish(&pad);
         Panel {
             since: now,
             frames: 0,
@@ -989,8 +1001,11 @@ impl Panel {
             banner: None,
             banner_failed: false,
             keymap,
-            menu: Menu::default(),
+            pad,
+            menu: Menu::new(Profile::from_env()),
             keys_path,
+            pad_path,
+            hold_off: false,
             down: [false; 256],
             menu_buffers: None,
             menu_failed: false,
@@ -1017,7 +1032,7 @@ impl Panel {
             self.down[usize::from(key.0)] = now;
         }
         for key in went_down {
-            match self.menu.press(&mut self.keymap, key) {
+            match self.menu.press(&mut self.keymap, &mut self.pad, key) {
                 Effect::None => {}
                 Effect::TogglePanel => {
                     shown().fetch_xor(true, Ordering::Relaxed);
@@ -1026,6 +1041,12 @@ impl Panel {
                     if let Some(path) = &self.keys_path {
                         // Not saving only means the change is gone next run.
                         let _ = self.keymap.save(path);
+                    }
+                }
+                Effect::PadChanged => {
+                    pad::publish(&self.pad);
+                    if let Some(path) = &self.pad_path {
+                        let _ = self.pad.save(path);
                     }
                 }
             }
@@ -1037,6 +1058,15 @@ impl Panel {
                 self.down[usize::from(key.0)] = key_down(key);
             }
         }
+        // While the menu is open the keyboard and mouse press nothing on the controller, and
+        // after it closes not until what is held (Escape, say) is let go.
+        let open = self.menu.is_open();
+        if open {
+            self.hold_off = true;
+        } else if self.hold_off && !Key::polled().any(key_down) {
+            self.hold_off = false;
+        }
+        pad::suspend(open || self.hold_off);
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
@@ -1244,7 +1274,7 @@ impl Panel {
             }
             if let Some(buffers) = &mut self.menu_buffers {
                 if std::mem::take(&mut self.menu_changed) {
-                    buffers.write_canvas(&paint_menu(&self.menu.view(&self.keymap)));
+                    buffers.write_canvas(&paint_menu(&self.menu.view(&self.keymap, &self.pad)));
                 }
                 let (w, h) = (MENU_W * scale, MENU_H * scale);
                 let origin = (width.saturating_sub(w) / 2, height.saturating_sub(h) / 2);

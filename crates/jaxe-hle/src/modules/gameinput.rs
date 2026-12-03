@@ -52,6 +52,8 @@ const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
+use jaxe_keys::pad::{PadBindings, PadInput, Profile};
+
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
@@ -80,39 +82,11 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
-/// Opt-in PC-style keyboard bindings for the stand-in gamepad
-/// (`JAXE_KBM_PC=1`). Left stick stays W/A/S/D; right stick is driven by
-/// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
-/// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
-/// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
-const PC_BUTTONS: [(u8, u32); 26] = [
-    (0x1B, MENU),           // Esc (also unlocks mouse look)
-    (b'P', MENU),           // Pause / Map
-    (b'V', VIEW),           // Change camera perspective
-    (0xA0, A),              // Left Shift: Sprint
-    (0xA1, A),              // Right Shift: Sprint
-    (0x0D, A),              // Enter: Confirm (menus)
-    (0x20, X),              // Space: Jump / Climb / Vault
-    (b'X', X),              // X fallback
-    (b'R', B),              // Reload / Melee
-    (0x08, B),              // Backspace: Back / Cancel (menus)
-    (b'F', Y),              // Enter / Exit vehicle
-    (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel (LB)
-    (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake (RB)
-    (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
-    (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
-    (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
-    (0x14, RIGHT_STICK),    // Caps Lock: Special (R3)
-    (b'H', RIGHT_STICK),    // H fallback (R3)
-    (b'E', RIGHT),          // E: Interact / Talk (D-pad Right)
-    (0x27, RIGHT),          // Right arrow (D-pad Right)
-    (0x26, UP),             // Up arrow: Phone (D-pad Up)
-    (b'M', UP),             // M: Phone / Menu (D-pad Up)
-    (0x28, DOWN),           // Down arrow: Character wheel / Minimap (D-pad Down)
-    (b'Z', DOWN),           // Z: Expand minimap / Character wheel (D-pad Down)
-    (0x25, LEFT),           // Left arrow (D-pad Left)
-    (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
-];
+/// The keyboard and mouse bindings of the stand-in gamepad are in `jaxe_keys::pad`: its default
+/// [`Profile`]s are the table above (the plain keyboard) and the opt-in PC layout
+/// (`JAXE_KBM_PC=1`: left stick W/A/S/D; right stick mouse look, toggled with F2 or `` ` ``, plus
+/// I/J/K/L; triggers LMB (RT) and RMB (LT); `Host::keys()` reports specific left/right modifiers
+/// `0xA0..=0xA5` rather than the generic `0x10..=0x12`). The F1 menu changes them.
 
 /// Whether PC mouse-look lock (`~` / `F2`) is currently active; read by
 /// `lifecycle` on `WM_SETCURSOR` to auto-hide the Windows cursor inside the
@@ -292,25 +266,66 @@ fn fallback(keys: &[KeyState]) -> PadState {
 }
 
 fn fallback_for(keys: &[KeyState], pc_mode: bool) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
+    let profile = if pc_mode { Profile::Pc } else { Profile::Basic };
+    fallback_with(keys, profile, &jaxe_keys::pad::shared())
+}
+
+/// The pad the keys held make, by the bindings (the defaults of `profile`, or what the F1
+/// menu changed).
+fn fallback_with(keys: &[KeyState], profile: Profile, bindings: &PadBindings) -> PadState {
+    let pressed = bindings.pressed(profile, |key| keys.iter().any(|k| k.virtual_key == key.0));
+    let on = |input: PadInput| if pressed.contains(&input) { 1.0 } else { 0.0 };
+    let mut pad = PadState {
+        left_trigger: on(PadInput::Lt),
+        right_trigger: on(PadInput::Rt),
+        left_x: on(PadInput::MoveRight) - on(PadInput::MoveLeft),
+        left_y: on(PadInput::MoveUp) - on(PadInput::MoveDown),
+        right_x: on(PadInput::LookRight) - on(PadInput::LookLeft),
+        right_y: on(PadInput::LookUp) - on(PadInput::LookDown),
+        ..Default::default()
     };
-    let table: &[(u8, u32)] = if pc_mode { &PC_BUTTONS } else { &FALLBACK_BUTTONS };
-    PadState {
-        buttons: table
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: if pc_mode { 0.0 } else { on(b'Z') },
-        right_trigger: if pc_mode { 0.0 } else { on(b'C') },
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+    for input in pressed {
+        pad.buttons |= button_bit(input);
+    }
+    pad
+}
+
+/// The button bit of a controller input; none for the triggers and the sticks.
+fn button_bit(input: PadInput) -> u32 {
+    match input {
+        PadInput::A => A,
+        PadInput::B => B,
+        PadInput::X => X,
+        PadInput::Y => Y,
+        PadInput::Lb => LEFT_SHOULDER,
+        PadInput::Rb => RIGHT_SHOULDER,
+        PadInput::L3 => LEFT_STICK,
+        PadInput::R3 => RIGHT_STICK,
+        PadInput::Menu => MENU,
+        PadInput::View => VIEW,
+        PadInput::DpadUp => UP,
+        PadInput::DpadDown => DOWN,
+        PadInput::DpadLeft => LEFT,
+        PadInput::DpadRight => RIGHT,
+        _ => 0,
+    }
+}
+
+/// Presses a controller input on a pad (a mouse button's, or a trigger or stick direction).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn press_input(pad: &mut PadState, input: PadInput) {
+    match input {
+        PadInput::Lt => pad.left_trigger = 1.0,
+        PadInput::Rt => pad.right_trigger = 1.0,
+        PadInput::MoveUp => pad.left_y = 1.0,
+        PadInput::MoveDown => pad.left_y = -1.0,
+        PadInput::MoveLeft => pad.left_x = -1.0,
+        PadInput::MoveRight => pad.left_x = 1.0,
+        PadInput::LookUp => pad.right_y = 1.0,
+        PadInput::LookDown => pad.right_y = -1.0,
+        PadInput::LookLeft => pad.right_x = -1.0,
+        PadInput::LookRight => pad.right_x = 1.0,
+        button => pad.buttons |= button_bit(button),
     }
 }
 
@@ -592,15 +607,20 @@ fn in_car_with(
     aim_with: u32,
     fire_with: u32,
 ) -> (PadState, PadState, (bool, bool)) {
-    let down = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
-    let f = down(b'F');
+    // The vehicle keys follow the PC bindings: enter / exit is the Y button's key, gas and brake
+    // the stick's up and down.
+    let bindings = jaxe_keys::pad::shared();
+    let held = |input: PadInput| {
+        bindings.keys(input, Profile::Pc).iter().any(|key| keys.iter().any(|k| k.virtual_key == key.0))
+    };
+    let f = held(PadInput::Y);
     let inside = if f && !car.1 { !car.0 } else { car.0 };
     let mut pad = fallback(keys);
     let mut mouse = mouse;
     if inside {
         let (aim, fire) = (mouse.left_trigger > 0.0, mouse.right_trigger > 0.0);
-        pad.right_trigger = if down(b'W') { 1.0 } else { 0.0 };
-        pad.left_trigger = if down(b'S') { 1.0 } else { 0.0 };
+        pad.right_trigger = if held(PadInput::MoveUp) { 1.0 } else { 0.0 };
+        pad.left_trigger = if held(PadInput::MoveDown) { 1.0 } else { 0.0 };
         (mouse.left_trigger, mouse.right_trigger) = (0.0, 0.0);
         if aim {
             press(&mut mouse, aim_with);
@@ -1528,7 +1548,8 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
-            if focused() {
+            // The F1 menu is open: the keys move around it and do not play the game.
+            if focused() && !jaxe_keys::pad::suspended() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -1560,7 +1581,7 @@ mod host {
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
-            if !pc_kbm() || !active {
+            if !pc_kbm() || !active || jaxe_keys::pad::suspended() {
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();
             }
@@ -1677,14 +1698,13 @@ mod host {
                 right_y,
                 ..Default::default()
             };
-            if lmb {
-                pad.right_trigger = 1.0; // LMB: Shoot / Attack / Gas (RT)
-            }
-            if rmb {
-                pad.left_trigger = 1.0; // RMB: Aim / Brake-Reverse (LT)
-            }
-            if mmb {
-                pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
+            // The mouse buttons press what the bindings say (by default LMB: Shoot / Attack /
+            // Gas (RT), RMB: Aim / Brake-Reverse (LT), MMB: Look behind / Special (R3)).
+            let bindings = jaxe_keys::pad::shared();
+            for (down, vk) in [(lmb, 0x01_u8), (rmb, 0x02), (mmb, 0x04)] {
+                if let Some(input) = down.then(|| bindings.input_of(jaxe_keys::Key(vk), Profile::Pc)).flatten() {
+                    press_input(&mut pad, input);
+                }
             }
             if wheel_open() {
                 pad.buttons |= LEFT_SHOULDER; // Mouse wheel: weapon wheel (LB) held open
@@ -2214,6 +2234,7 @@ mod tests {
 
     #[test]
     fn f_flips_vehicle_keys() {
+        jaxe_keys::pad::publish(&PadBindings::default());
         let mouse = |aim: bool, fire: bool| PadState {
             left_trigger: if aim { 1.0 } else { 0.0 },
             right_trigger: if fire { 1.0 } else { 0.0 },
@@ -2257,7 +2278,7 @@ mod tests {
             key(b'V'), // V -> View (Camera)
             key(0x1B), // Esc -> Menu
         ];
-        let mapped = fallback_for(&keys, true);
+        let mapped = fallback_with(&keys, Profile::Pc, &PadBindings::default());
         assert_eq!(
             mapped.buttons,
             A | X

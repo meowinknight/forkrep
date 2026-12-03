@@ -358,6 +358,7 @@ version = "0.1.0"
 dependencies = [
  "jaxe-formats",
  "jaxe-gpu",
+ "jaxe-keys",
  "jaxe-loader",
  "jaxe-pe",
  "opus-pure",

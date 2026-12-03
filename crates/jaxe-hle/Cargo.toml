@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 jaxe-gpu.workspace = true
+jaxe-keys.workspace = true
 jaxe-loader.workspace = true
 jaxe-pe.workspace = true
 jaxe-formats.workspace = true
